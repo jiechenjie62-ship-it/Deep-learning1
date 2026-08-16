@@ -1,0 +1,648 @@
+# BindCraft 使用手册：从靶标结构到可实验验证的候选结合蛋白
+
+> 适用对象：第一次接触计算蛋白质结合物设计、具备基础 Linux/蛋白结构知识的研究人员  
+> 核验日期：2026-08-16  
+> 软件基线：BindCraft `main` 分支，参考提交 `b971db42ba6e091afab63ccb30ae02215150a990`  
+> 重要边界：BindCraft 生成的是**研究候选**。计算通过不等于真实结合，更不等于具有目标亲和力、特异性、安全性或治疗价值。
+
+## 1. 手册范围与资料来源
+
+本手册以以下一手资料为准：
+
+- [BindCraft 官方仓库](https://github.com/martinpacesa/BindCraft)
+- [官方 Wiki：De novo binder design with BindCraft](https://github.com/martinpacesa/BindCraft/wiki/De-novo-binder-design-with-BindCraft)
+- [Nature 论文：One-shot design of functional protein binders with BindCraft](https://www.nature.com/articles/s41586-025-09429-6)
+- [当前安装脚本](https://raw.githubusercontent.com/martinpacesa/BindCraft/main/install_bindcraft.sh)
+- [当前默认高级配置](https://raw.githubusercontent.com/martinpacesa/BindCraft/main/settings_advanced/default_4stage_multimer.json)
+- [当前默认筛选配置](https://raw.githubusercontent.com/martinpacesa/BindCraft/main/settings_filters/default_filters.json)
+- [当前目标配置示例](https://raw.githubusercontent.com/martinpacesa/BindCraft/main/settings_target/PDL1.json)
+
+BindCraft 尚无稳定 GitHub Release；`main` 分支会变化。因此，开始正式项目时应记录仓库提交号，并备份实际使用的 target、filter 和 advanced 三个 JSON 文件。论文反映发表时的方法，当前源码与 JSON 则决定实际运行行为；若二者不一致，以所安装提交的代码和配置为准。
+
+用户提供的 `AI chat in Sider.txt` 仅包含“什么是 sp2 杂化和 sp3 杂化”，与 BindCraft 无关，未纳入本手册。
+
+## 2. BindCraft 是什么、适合做什么
+
+BindCraft 是一个从**靶标蛋白三维结构**出发，自动生成 de novo 蛋白质结合物（binder）的开源流程。它不需要预先准备一个天然支架库，也可以在未指定结合位点时自行搜索较有利的表面区域。
+
+典型用途包括：
+
+- 设计阻断蛋白—蛋白相互作用的结合蛋白；
+- 针对受体、酶、抗原或结构域生成研究试剂；
+- 设计识别特定构象或表位的候选物；
+- 为后续 BLI、SPR、MST、ELISA、细胞功能实验等提供少量优先候选。
+
+不应把它理解为：
+
+- 直接计算或保证解离常数 Kd 的工具；
+- 自动完成脱靶、免疫原性、毒性或药代评价的平台；
+- 仅凭最高分结构就可以跳过实验的系统；
+- 抗体成熟、药物开发或临床验证的替代品。
+
+论文在 12 个靶标上报告了较高的实验命中率和纳摩尔级候选，但这是特定研究体系的结果，不是对新靶标的保证。
+
+## 3. 核心原理
+
+### 3.1 总体流程
+
+BindCraft 可概括为四步：
+
+1. **AF2-Multimer 反向设计**：从随机 binder 序列出发，在目标结构旁共同优化 binder 序列、折叠和界面。
+2. **ProteinMPNN 序列优化**：默认保留已形成的界面，重设计 binder 核心和表面，以改善可折叠性、稳定性和可溶性。
+3. **独立复预测与单体检查**：重新预测 MPNN 序列的靶标—binder 复合物，并单独预测游离 binder。
+4. **AF2 与 Rosetta 联合过滤**：综合结构置信度、界面误差、形状互补、氢键、表面疏水性、结合前后构象差异等指标筛除不可靠候选。
+
+这可以理解为三道自洽性检查：初始 hallucination 是否成立、改序列后是否仍能复现界面、binder 脱离靶标后是否仍保持相近折叠。它能降低假阳性比例，但不能消除假阳性或假阴性。
+
+### 3.2 为什么能“反向”使用 AlphaFold2
+
+普通结构预测是“给定序列，预测结构”；BindCraft 则固定目标结构，把 binder 序列作为可优化变量。每轮把目标模板和 binder 序列送入 AlphaFold2，计算一个复合损失函数，再将误差反向传播到 binder 的 `L × 20` 序列表示上，其中 `L` 为 binder 长度，20 对应标准氨基酸。多轮更新后，序列逐渐趋向同时满足以下目标的解：
+
+- binder 自身折叠置信度较高；
+- binder 内部紧凑并形成合理接触；
+- binder 与靶标形成较可信界面；
+- 界面靠近用户指定热点，或在未指定热点时由综合损失自行选择；
+- binder 不呈现明显松散、塌陷或不合理构象。
+
+设计和复预测均使用无 MSA/单序列模式，因为 de novo 序列没有天然同源序列和共进化信息。模型主要依赖训练中学到的结构规律与“伪能量函数”。
+
+### 3.3 默认损失项
+
+论文方法与当前默认配置中的主要目标包括：
+
+| 损失项 | 默认权重 | 作用 |
+|---|---:|---|
+| binder pLDDT | 0.1 | 提高 binder 局部结构置信度 |
+| interface pTM（i_pTM） | 0.05 | 提高链间相对定位置信度 |
+| binder 内 pAE | 0.4 | 降低 binder 内部预测误差 |
+| binder—target 间 pAE | 0.1 | 降低界面相对定位误差 |
+| binder 内接触 | 1.0 | 促进紧凑、可折叠的内部核心 |
+| binder—target 接触 | 1.0 | 促进形成界面；指定热点后只对热点区域计算该目标 |
+| 回转半径 | 0.3 | 抑制松散或过度延展的 binder |
+| helicity | -0.3 | 默认负螺旋偏置，帮助采样非纯 α 螺旋拓扑 |
+| N/C 末端距离 | 0.1，可选 | 让两端靠近，便于环插入或融合设计 |
+
+这些权重不是亲和力函数。新手不应把提高某一权重等同于提高结合强度。
+
+### 3.4 四阶段序列优化
+
+默认 `4stage` 算法逐步把连续序列空间转为真实离散序列：
+
+1. `soft_iterations = 75`：在 relaxed/logit 空间探索，单个位点可同时具有多种氨基酸成分；
+2. `temporary_iterations = 45`：通过温度逐步降低的 softmax 收敛到更尖锐的氨基酸概率；
+3. `hard_iterations = 5`：模型前向看到 one-hot 序列，梯度仍通过 soft 表示传播；
+4. `greedy_iterations = 15`：从上一阶段的分布中尝试离散突变，保留能降低损失的变化。
+
+设计时随机切换五套 AF2-Multimer 模型权重，减少对单一模型的对抗性过拟合。低置信轨迹会提前终止；检测到 β-sheet 较多的轨迹时会增加 recycle。
+
+### 3.5 ProteinMPNN 和最终验证的作用
+
+AF2 hallucination 得到的序列可能计算上漂亮，但表达或纯化不佳。BindCraft 默认使用 ProteinMPNN 的 `soluble` 权重：
+
+- 论文方法中保留距靶标界面 4 Å 内的 binder 残基；
+- 对其它核心和表面位点设计 20 条新序列；
+- 默认采样温度 0.1、backbone noise 0；
+- 当前默认每条初始轨迹最多保留 2 条通过全部筛选的 MPNN 序列，以增加界面多样性。
+
+随后用与设计阶段不同的 AF2 模型体系复预测复合物和游离 binder，再用 PyRosetta FastRelax 与 InterfaceAnalyzer 计算物理指标。当前默认采用 `soluble` MPNN，往往使表面更偏负电；若确实需要较中性的电荷分布，可研究 `original` 权重，但应重新验证表达、稳定性和界面是否保持。
+
+## 4. 硬件、系统与许可
+
+### 4.1 官方支持边界
+
+- **操作系统**：Linux-based 系统；Windows 原生不在官方支持范围。
+- **GPU**：必须为 CUDA-compatible NVIDIA GPU；程序启动时若 JAX 看不到 GPU 会直接退出。
+- **包管理器**：conda 或 mamba。
+- **集群**：官方提供 Slurm 脚本；也可在单机 Linux 上直接运行 Python。
+- **Colab**：可用于学习和小规模测试，但官方 Wiki 提醒其可能明显慢于本地安装，并受显存、运行时长和断线限制。
+
+### 4.2 资源估算
+
+| 资源 | 官方经验值或注意事项 |
+|---|---|
+| GPU 显存 | 关键瓶颈；32 GB 约容纳 target+binder 总计 550 aa，80 GB 约 950 aa |
+| 推荐 GPU | L40、V100、A100、H100 等大显存卡 |
+| 系统内存 | 建议至少 40 GB；大复合物编译或 PyRosetta 可能占用更多 |
+| CPU | 通常单核即可，GPU 是主要计算资源 |
+| AF2 权重 | 约 5.3 GB |
+| 项目存储 | 长期大规模运行建议准备 TB 级空间；动画、图和结构模型是主要增长项 |
+
+显存和耗时主要随“输入 target 残基数 + binder 长度”增加。单条 trajectory 不能拆到多块 GPU；可以在不同 GPU 上启动多个独立进程并写入同一输出目录。这样做时必须使用完全相同的 target、filter 与 advanced 配置，确保共享文件系统可靠，并避免同时人工清理或改写同一输出目录。
+
+### 4.3 许可
+
+BindCraft 仓库采用 MIT 许可，但安装脚本会安装 PyRosetta。商业使用 PyRosetta 需要单独取得许可；BindCraft 的 MIT 许可不自动覆盖依赖软件、模型权重、输入数据库或后续用途的许可。
+
+## 5. 安装
+
+### 5.1 安装前检查
+
+在 Linux 终端确认：
+
+```bash
+nvidia-smi
+conda --version
+git --version
+```
+
+记录 NVIDIA 驱动和其支持的 CUDA 版本。安装脚本最常见的问题是 CUDA、JAX、JAXLIB 与驱动不匹配。
+
+### 5.2 官方安装方式
+
+```bash
+git clone https://github.com/martinpacesa/BindCraft /path/to/BindCraft
+cd /path/to/BindCraft
+bash install_bindcraft.sh --cuda '12.4' --pkg_manager 'conda'
+```
+
+根据机器实际情况替换：
+
+- `/path/to/BindCraft`：安装位置；
+- `12.4`：与驱动兼容的 CUDA 版本，不应照抄；
+- `conda`：可替换为 `mamba`。
+
+当前脚本会创建 Python 3.10 的 `BindCraft` 环境，安装 `numpy<2.0.0`、`jax/jaxlib >=0.4, <=0.6.0`、ColabDesign、PyRosetta 等，并下载 AF2 参数。不要在安装成功后随意升级 JAX、Flax、NumPy 或 CUDA 相关包。
+
+### 5.3 安装验证
+
+```bash
+conda activate BindCraft
+python -c "import jax; print(jax.devices())"
+python -c "import colabdesign, pyrosetta; print('imports OK')"
+test -f params/params_model_5_ptm.npz && echo "AF2 params OK"
+```
+
+预期 `jax.devices()` 中出现 GPU；仅出现 CPU 时，BindCraft 不能正常运行。
+
+### 5.4 安装故障原则
+
+若出现 JAX/CUDA 错误，优先：
+
+1. 记录完整报错、驱动版本和 `nvidia-smi` 输出；
+2. 核对驱动可支持的 CUDA，而不是只看本机是否存在某个 CUDA Toolkit；
+3. 删除失败的独立 `BindCraft` conda 环境后按正确 CUDA 重建；
+4. 避免在损坏环境中反复混装 pip 与 conda 版本。
+
+若 conda 环境无法由 Slurm 非交互 shell 激活，可在 Slurm 脚本中使用环境的绝对路径 `source .../bin/activate .../envs/BindCraft`。不要把个人机器上的路径原样复制到集群。
+
+## 6. 靶标 PDB 准备
+
+输入质量通常比微调损失权重更影响成功率。
+
+### 6.1 结构来源
+
+可使用实验结构（晶体、冷冻电镜、NMR）或预测结构（AF2/AF3/Boltz/Rosetta/MD 等）。官方未发现一种来源对所有靶标始终更优；结构高度相似的不同模型、构象或截短版本也可能产生完全不同的计算成功率。
+
+建议为重要项目准备多个合理输入：
+
+- 实验结构原始构象；
+- 补全缺失环区的预测模型；
+- 不同功能构象或配体状态；
+- 两到三个合理的截短边界；
+- 不同热点小片区。
+
+### 6.2 截短原则
+
+尽量保留正确结合环境，同时最小化无关残基：
+
+- 删除不参与目标位点构象稳定的无关链或结构域；
+- 删除与结合无关的长柔性末端和低可信 loop；
+- 优先在结构域边界、Gly/Pro 附近的 hinge 或高 B-factor/低 pLDDT 区域截断；
+- 不要留下半个残基、孤立原子或残基的一部分；
+- 避免因截短暴露大面积天然疏水核心；
+- 位点附近必须保留足够结构上下文，否则局部片段可能在预测中随机重排。
+
+官方允许某些“不可能独立折叠”的工程化截短，例如为了降低 GPCR 等膜蛋白的计算量而拆分跨膜螺旋，但这种输入仍须保留能够约束目标表面的结构环境，并在完整生物学体系中重新检查。
+
+### 6.3 编号、链和非蛋白成分
+
+在 PyMOL 或 ChimeraX 中逐项确认：
+
+- PDB 链 ID 与 JSON 的 `chains` 一致；
+- hotspot 编号对应**输入文件中的实际编号**，不是 UniProt 序列号、论文编号或未截短结构编号；
+- 不存在重复原子、altloc 混乱、缺失主链原子、孤立 HETATM 或 partial residue；
+- 目标位点没有被糖链、膜、配体、其它亚基或天然复合物遮挡；
+- 若 PTM、辅因子或金属对表位构象重要，必须在设计策略和后续验证中单独评估。
+
+BindCraft 的默认输入和评分不能自动替代对真实膜环境、糖基化、寡聚状态与构象平衡的判断。
+
+## 7. 热点残基（hotspot）
+
+热点是希望 binder 接触的 target 残基。它们通过接触损失引导搜索，但**不是硬性几何约束**。
+
+### 7.1 格式
+
+```json
+"target_hotspot_residues": "23,25,27-30"
+```
+
+多链示例：
+
+```json
+"target_hotspot_residues": "A23,A25,A27-50,B45,B73,C24"
+```
+
+也可指定整链，如 `"A23,A37,B45,C"` 中的 `C`。若设为 `null`，BindCraft 根据综合损失自行选择位点。
+
+### 7.2 如何选热点
+
+新手优先选择：
+
+- 表面暴露、空间上聚成一个小斑块的多个残基；
+- 位于稳定 α-helix 或 β-sheet，而不是高度柔性的 loop；
+- 带有 F、Y、W、I、L、M 等较疏水、旋转异构较少的锚点；
+- 在完整生物学复合物中仍可接近的功能表位。
+
+不要只因某个位点“功能重要”就认为它容易设计。高度带电、完全亲水、平坦且柔性的界面通常更难。
+
+### 7.3 热点偏移怎么办
+
+若 binder 总是结合到附近更有利的位置，这可能是综合损失的正常结果。处理顺序：
+
+1. 检查热点编号和链是否正确；
+2. 缩小输入，去除竞争性 off-target 表面；
+3. 在结构模型中将竞争位点突变为 Lys，降低其被选择的倾向；
+4. 尝试 `_hardtarget` 预设；
+5. 以已有 binder 占据 off-target 位点的结构作为新输入，引导搜索到目标位点。
+
+强行设计到本身不利的表面可能提高计算失败率并降低实验命中率。
+
+## 8. 设计长度和预设选择
+
+### 8.1 长度
+
+- 常规球状 binder：推荐先尝试 60–180 aa；
+- 当前较可靠上限：约 250 aa；
+- 肽 binder：常用 8–25 aa，必须配套 peptide advanced settings 和 peptide filters；
+- 极短肽虽可在技术上生成，但很少通过筛选。
+
+不同靶标的最佳长度不同。初轮可用较宽范围探索，观察成功长度分布后再缩窄。肽的计算通过率通常比常规 binder 低 5–10 倍。
+
+### 8.2 官方预设
+
+| 文件名特征 | 用途 | 新手建议 |
+|---|---|---|
+| `default_4stage_multimer.json` | 常规 binder | 首轮默认选择 |
+| `betasheet_*` | 增加 β-sheet 拓扑采样 | 仅在需要非 α-helical 拓扑时使用，成功率可能下降 |
+| `peptide_*` | 短肽设计 | 必须同时使用 peptide filters |
+| `*_mpnn.json` | 允许 MPNN 重设计界面 | 可能改变关键静电作用，需谨慎验证 |
+| `*_hardtarget.json` | 用 initial guess 加强复预测偏置 | 位点难复现时救援，可能降低实验成功率 |
+| `*_flexible.json` | 放宽 target 模板约束 | 适合构象变化、hinge、柔性 loop；也增加不确定性 |
+
+对于总残基数超过约 600 的复合物，官方建议考虑 `predict_bigbang`。除非已有明确失败模式，新手不应随意改变 loss 权重、迭代数或放宽筛选。
+
+## 9. 创建 target JSON
+
+复制官方示例并改名，例如 `settings_target/my_target.json`：
+
+```json
+{
+  "design_path": "/absolute/output/my_target/",
+  "binder_name": "mytarget",
+  "starting_pdb": "/absolute/input/my_target_trimmed.pdb",
+  "chains": "A",
+  "target_hotspot_residues": "A45,A47,A50-53",
+  "lengths": [60, 180],
+  "number_of_final_designs": 100
+}
+```
+
+字段说明：
+
+| 字段 | 含义 | 常见错误 |
+|---|---|---|
+| `design_path` | 输出目录 | 相对路径、无写权限、多个不同任务共用同一目录 |
+| `binder_name` | 文件名前缀 | 含空格或特殊字符；不同任务重名 |
+| `starting_pdb` | target PDB 绝对路径 | 文件不存在、PDB 未清理、编号与 hotspot 不一致 |
+| `chains` | 参与 target 设计的链 | 写成错误链；误以为其它链仍参与约束 |
+| `target_hotspot_residues` | 热点字符串或 `null` | 把 `null` 写成字符串 `"null"`；使用原始 UniProt 编号 |
+| `lengths` | `[最小长度, 最大长度]` | 过长导致 OOM；肽长度却使用常规配置 |
+| `number_of_final_designs` | 通过全部筛选的目标数量 | 误解为 trajectory 数量 |
+
+正式运行前可用 JSON 解析器检查语法：
+
+```bash
+python -m json.tool settings_target/my_target.json > /dev/null
+```
+
+## 10. 启动运行
+
+### 10.1 单机 Linux
+
+```bash
+conda activate BindCraft
+cd /path/to/BindCraft
+python -u ./bindcraft.py \
+  --settings './settings_target/my_target.json' \
+  --filters './settings_filters/default_filters.json' \
+  --advanced './settings_advanced/default_4stage_multimer.json'
+```
+
+`--settings/-s` 必填；Python 脚本对 `--filters/-f` 和 `--advanced/-a` 有默认路径。为了可复现性，建议三项都显式写出。
+
+### 10.2 Slurm
+
+```bash
+sbatch ./bindcraft.slurm \
+  --settings './settings_target/my_target.json' \
+  --filters './settings_filters/default_filters.json' \
+  --advanced './settings_advanced/default_4stage_multimer.json'
+```
+
+提交前编辑 `bindcraft.slurm` 中的分区、GPU、内存、时间、日志和 conda 路径。官方 Slurm 包装脚本会把 filters 和 advanced 参数继续传给 Python，因此集群运行时应显式提供两项。
+
+### 10.3 并行采样
+
+单条 trajectory 不能跨 GPU。若有多块 GPU，可在每块 GPU 上启动一个相同任务实例，写入同一 `design_path` 以累计候选。必须保证：
+
+- 三个 JSON 完全一致；
+- `binder_name` 一致且随机 seed 防止命名冲突；
+- 共享文件系统支持并发读写；
+- 不同时运行另一个不同靶标或不同配置到同一目录；
+- 停止时先终止所有进程，再进行重排或人工清理。
+
+## 11. 运行时会发生什么
+
+每轮大致经历：
+
+1. 随机选择 `lengths` 范围内的 binder 长度和 seed；
+2. 运行 AF2 hallucination，形成一个 trajectory；
+3. 早期置信度、接触或 clash 不合格的轨迹进入低置信或冲突类别；
+4. 对合格轨迹进行 Rosetta relax 与界面分析；
+5. 运行 ProteinMPNN 产生多个新序列；
+6. 分别复预测复合物和 binder 单体；
+7. 计算 AF2 与 Rosetta 指标；
+8. 通过全部 filter 的最佳模型复制到 `Accepted/`；
+9. 达到 `number_of_final_designs` 后按平均 i_pTM 排名并写入 `Accepted/Ranked/`。
+
+默认配置从第 600 条 trajectory 开始监测接受率；若通过率低于 1%，可提前终止，避免持续浪费计算。这通常提示该 PDB、截短、热点或预设组合不理想。
+
+## 12. 输出目录和文件
+
+主要目录：
+
+```text
+design_path/
+├── Accepted/
+│   ├── Ranked/
+│   ├── Animation/
+│   └── Plots/
+├── Trajectory/
+│   ├── Relaxed/
+│   ├── LowConfidence/
+│   ├── Clashing/
+│   ├── Animation/
+│   └── Plots/
+├── MPNN/
+│   ├── Relaxed/
+│   ├── Binder/
+│   └── Sequences/
+├── Rejected/
+├── trajectory_stats.csv
+├── mpnn_design_stats.csv
+├── final_design_stats.csv
+└── failure_csv.csv
+```
+
+| 输出 | 含义 |
+|---|---|
+| `trajectory_stats.csv` | 初始 AF2 trajectory 的序列、置信度、界面和耗时 |
+| `mpnn_design_stats.csv` | 每个 MPNN 序列的复合物、单体及 Rosetta 指标 |
+| `final_design_stats.csv` | 达到目标数量后写出的最终排名表 |
+| `failure_csv.csv` | 各类早停和 filter 失败计数，用于判断主要瓶颈 |
+| `Accepted/` | 通过全部筛选的结构 |
+| `Accepted/Ranked/` | 按平均 i_pTM 排序并加排名前缀的结构 |
+| `Rejected/` | 完成复预测但未通过最终 filters 的最佳模型 |
+
+默认会删除部分未 relax 的结构和 binder 单体结构，并在结束时压缩 trajectory 动画和图。若需要保留 FASTA，可复制 advanced JSON 后将 `save_mpnn_fasta` 设为 `true`；序列本身始终可从 CSV 提取。
+
+## 13. 如何理解主要指标
+
+### 13.1 置信度指标
+
+| 指标 | 直观含义 | 好的方向 | 不能说明什么 |
+|---|---|---|---|
+| pLDDT | 复合物局部结构置信度 | 高 | 不等于结合亲和力 |
+| pTM | 整体拓扑/相对结构置信度 | 高 | 不专门衡量界面 |
+| i_pTM | 链间相对定位置信度 | 高 | 可作结合可能性的排序，不是 Kd |
+| i_pAE | 界面相对位置预测误差，已归一化 | 低 | 不直接给出实验误差或能量 |
+| Binder pLDDT | 游离 binder 的折叠置信度 | 高 | 不保证表达、单分散或稳定性 |
+| Binder RMSD | bound 与 unbound binder 骨架差异 | 低 | 柔性/诱导契合 binder 可能被过度惩罚 |
+
+### 13.2 物理与界面指标
+
+| 指标 | 含义 | 常见解读 |
+|---|---|---|
+| ShapeComplementarity | 界面形状互补 | 越高通常越紧密 |
+| dG | Rosetta 界面能量 | 更负通常更有利，但不是实验自由能 |
+| dSASA | 结合时埋藏表面积 | 过小可能说明界面不足 |
+| n_InterfaceResidues | binder 界面残基数 | 太少通常不稳健 |
+| n_InterfaceHbonds | 界面氢键数 | 多并不自动意味着高亲和力，仍看几何与埋藏 |
+| n_InterfaceUnsatHbonds | 埋藏但未满足的氢键供受体 | 越少越好 |
+| Surface_Hydrophobicity | binder 表面疏水比例 | 过高增加聚集和表达风险 |
+| Hotspot RMSD | MPNN 复预测相对初始位点的偏移 | 过高提示结合位点漂移 |
+| Target RMSD | 设计复合物中 target 相对输入的变化 | 大变化需判断是否生物学合理 |
+
+### 13.3 当前默认关键阈值
+
+以下是当前 `main` 的 `default_filters.json` 中最需要新手理解的阈值。完整 JSON 还包含模型 1、模型 2 及平均值等多项条件；不要仅凭下表手工重建配置。
+
+| 条件 | 当前默认门槛 |
+|---|---:|
+| Average pLDDT | ≥ 0.80 |
+| Average pTM | ≥ 0.55 |
+| Average i_pTM | ≥ 0.50 |
+| Average i_pAE | ≤ 0.35 |
+| Average surface hydrophobicity | ≤ 0.35 |
+| Average shape complementarity | ≥ 0.60 |
+| Average dG | ≤ 0 |
+| Average dSASA | ≥ 1 |
+| Average interface residues | ≥ 7 |
+| Average interface H-bonds | ≥ 3 |
+| Average buried unsatisfied H-bonds | ≤ 4 |
+| Average hotspot RMSD | ≤ 6 Å |
+| Binder-alone pLDDT | ≥ 0.80 |
+| Binder RMSD | ≤ 3.5 Å |
+
+默认还限制平均界面 Lys 和 Met 数量不超过 3。论文方法用“少于 3”描述研究版标准，而当前 JSON 的比较逻辑是值大于 3 才拒绝；这是版本细节差异，实际运行以所使用 JSON 为准。
+
+## 14. 监控和诊断
+
+运行时重点看三个方面：
+
+1. `Accepted/` 是否持续出现结构；
+2. `failure_csv.csv` 中哪类失败累积最快；
+3. 新出现的 Accepted 结构是否命中目标位点、是否折叠紧凑、是否存在明显穿插或生物学碰撞。
+
+若数小时没有任何 Accepted，不要第一时间放松 filters。优先尝试：
+
+1. 更小且更合理的 target 截短；
+2. 另一种实验/预测构象；
+3. 更好的 hotspot 斑块或 `null` 自动选位点；
+4. 调整 binder 长度范围；
+5. 与失败模式匹配的官方预设。
+
+只有在多个合理输入都失败且理解每个指标后，才复制默认 JSON 做有记录的单变量修改。永远保留原始默认配置。
+
+## 15. 候选选择
+
+### 15.1 需要多少计算候选
+
+官方建议尽量得到至少 100 个通过全部计算筛选的 designs。论文方法称通常需要约 300–3,000 条 trajectory；Wiki 指出困难靶标可达 1,000–10,000，甚至完全没有候选。
+
+### 15.2 不要只按 i_pTM 从上往下选
+
+i_pTM 对“可能结合/不结合”的二元优先级有用，但与亲和力不相关。合理的选择顺序是：
+
+1. 先剔除错误位点、明显 clash、暴露疏水核心、松散折叠和异常穿插；
+2. 按初始 trajectory/界面模式聚类，优先保留界面多样性；
+3. 避免从同一 trajectory 选择多个几乎相同的 MPNN 近亲；
+4. 在完整生物学复合物、膜或寡聚体背景中复预测并检查空间冲突；
+5. 检查目标表位的糖基化、PTM、配体、天然配体竞争和可接近性；
+6. 再综合 i_pTM、i_pAE、binder RMSD、界面化学和表达风险排序。
+
+### 15.3 人工可视检查清单
+
+在 PyMOL 或 ChimeraX 中检查：
+
+- binder 是否真正覆盖预期热点；
+- 界面面积是否过小；
+- binder 是否有紧凑疏水核心；
+- 是否存在长而无支撑的 loop；
+- N/C 端是否插入靶标或靠近不适合加标签的位置；
+- target 是否被异常拉伸、压扁或局部解折叠；
+- 是否与膜、糖链、配体、其它亚基或细胞表面发生碰撞；
+- 多个候选是否其实只是一种界面模式的重复样本。
+
+## 16. 实验验证路线
+
+计算结果的终点不是“最高分”，而是可重复的实验结合与功能证据。
+
+### 16.1 初始实验数量
+
+官方材料给出的经验略有不同：仓库 README 建议从至少 100 个计算通过设计中实验测试前 5–20 个；论文通常从 top 20 选择约 10 个；Wiki 称常规筛 10 个即可起步，追求 pM 级时应筛 50–100 个。应根据靶标难度、界面多样性和实验预算决定，而不是把任一数字当保证。
+
+### 16.2 建议的验证层级
+
+1. **序列与构建检查**：检查禁用氨基酸、标签位置、蛋白酶切位点、信号肽、二硫键和表达宿主；按宿主做密码子优化。
+2. **表达与纯化**：小规模表达，SDS-PAGE 检查可溶性和纯度；记录产量。
+3. **单分散与寡聚状态**：SEC，必要时 SEC–MALS 或分析超速离心；排除聚集或意外多聚。
+4. **折叠与稳定性**：CD、nanoDSF/DSF 或其它热稳定性方法；确认设计二级结构与可逆性。
+5. **结合初筛**：BLI、SPR、MST、pull-down、ELISA 或适合体系的方法，并设置无关蛋白和空白对照。
+6. **定量动力学**：浓度梯度测量 kon、koff 和 Kd；避免因质量传递、再结合或固定化方式误判。
+7. **位点验证**：竞争实验、热点突变、天然配体竞争或结构测定。
+8. **特异性与脱靶**：测试同源蛋白、同折叠蛋白和生物学相关非靶标。
+9. **功能验证**：只有在结合已确认后，进行抑制、激活、细胞、病毒、基因编辑或其它功能实验。
+
+二价 Fc 融合可能产生 avidity，使 apparent Kd 看起来更强；必须与单价 binder 亲和力区分。治疗相关用途还需要免疫原性、毒性、稳定性、脱靶、药代和监管评价。
+
+## 17. 常见问题与排错
+
+| 现象 | 最可能原因 | 优先处理 |
+|---|---|---|
+| `No GPU device found` | JAX 未识别 CUDA GPU | 检查 `nvidia-smi`、驱动、JAX/JAXLIB/CUDA 匹配；不要用 CPU 强行跑 |
+| 安装时报 JAX/CUDA 错误 | 依赖版本不匹配 | 在干净环境按正确 `--cuda` 重装 |
+| GPU OOM | target+binder 总残基过多 | 先截短 target、缩小长度范围；不要先删质量 filters |
+| `Mismatched number of atoms during alignment` | 截短后保留 partial residue 或孤立原子 | 在 PyMOL/ChimeraX 完整删除残基并重新保存 PDB |
+| hotspot 未命中 | 编号错误或附近有更优表面 | 核对编号；重新截短；处理竞争位点；再考虑 `_hardtarget` |
+| 很久没有 Accepted | 输入构象、截短、热点或长度不合适 | 先换 PDB/截短/热点/长度，不要直接放宽 filters |
+| 约 600 条后自动停止 | 接受率低于默认 1% | 把该组合视为失败，重新定义设计问题 |
+| trajectory 被压扁或变形 | AF2-Multimer 对序列敏感产生异常解 | 让早停/筛选丢弃，不要手工把异常轨迹当候选 |
+| 存储快速增长 | 动画、plots、pickle、结构模型累积 | 保持默认删除/压缩；关闭动画和 plots；不要启用 trajectory pickle |
+| 通过很多但模式单一 | 同一界面或 trajectory 的近亲重复 | 按结构/界面聚类，限制每个 trajectory 的实验候选数 |
+| 分数高但不表达/不结合 | 计算假阳性或真实体系差异 | 检查单体折叠、表面疏水、完整复合物、PTM/膜/寡聚体和实验构建设计 |
+
+## 18. 新手推荐的标准操作流程（SOP）
+
+### 阶段 A：定义问题
+
+- 明确要阻断、识别还是招募；
+- 确认目标构象和生物学表位；
+- 预先定义实验阳性、阴性和脱靶对照。
+
+### 阶段 B：准备输入
+
+- 准备 2–4 个合理 target 结构/截短版本；
+- 完整清理 PDB，核对链和编号；
+- 选择小片热点或设置 `null`；
+- 首轮长度用 60–180 aa。
+
+### 阶段 C：首轮计算
+
+- 使用 `default_4stage_multimer.json`；
+- 使用 `default_filters.json`；
+- 每个输入先观察早期 Accepted 与失败模式；
+- 不修改 loss 权重。
+
+### 阶段 D：扩展采样
+
+- 对有接受率的组合扩展至至少 100 个计算通过 designs；
+- 多 GPU 时运行相同配置的独立实例；
+- 保存提交号和三个 JSON。
+
+### 阶段 E：候选整理
+
+- 在 `Accepted/` 中人工检查；
+- 按界面模式和 trajectory 去冗余；
+- 在完整生物学复合物中复预测；
+- 从 top 20 中优先选择约 10 个界面多样的候选起步。
+
+### 阶段 F：实验闭环
+
+- 表达、纯化、单分散、折叠；
+- 结合初筛和动力学；
+- 竞争/突变确认位点；
+- 同源蛋白与无关蛋白脱靶；
+- 再做功能与更高层级验证。
+
+## 19. 关键注意事项汇总
+
+1. Linux + CUDA NVIDIA GPU 是本地运行的基本要求。
+2. 先固定代码提交号，保存实际 JSON；不要只记录“用了默认参数”。
+3. 输入 PDB 的构象、截短和编号是最常见的成败来源。
+4. hotspot 是软引导，不是绝对约束。
+5. 首轮使用默认 advanced 和 filters；先改输入，再考虑改超参数。
+6. 常规 binder 首选 60–180 aa；肽必须使用配套 peptide 设置与 filters。
+7. 单条 trajectory 不能跨 GPU；多 GPU 只能并行多个独立实例。
+8. `Accepted` 表示通过当前计算筛选，不表示实验阳性。
+9. i_pTM 可以帮助优先排序，但不能预测 Kd 或亲和力名次。
+10. 不要只选择同一 trajectory 的多个 MPNN 近亲；界面多样性更重要。
+11. 必须在完整生物学复合物、膜、糖基化和 PTM 背景中检查可及性与碰撞。
+12. 最终结论只能来自表达、折叠、结合、特异性和功能实验。
+13. 商业使用需单独确认 PyRosetta 及其它依赖许可。
+14. 任何治疗或人体相关用途都需要额外的生物安全、伦理与监管评估。
+
+## 20. 术语表
+
+| 术语 | 简释 |
+|---|---|
+| binder | 与目标分子特异结合的设计蛋白或肽 |
+| de novo design | 不以天然 binder 序列为直接模板，从头生成新序列/结构 |
+| trajectory | 一次随机初始化并经过 AF2 反向优化得到的初始设计路径和结果 |
+| hallucination | 通过优化输入序列，使结构预测网络产生满足目标的结构 |
+| hotspot | 希望 binder 接触的 target 表面残基 |
+| MSA-free | 不使用多序列比对和共进化信息 |
+| pLDDT | 局部结构预测置信度 |
+| pTM | 整体结构/相对拓扑置信度 |
+| i_pTM | 界面相对定位置信度 |
+| i_pAE | 界面预测对齐误差；BindCraft 表中为归一化值 |
+| ProteinMPNN | 给定骨架设计蛋白序列的神经网络 |
+| PyRosetta | Rosetta 的 Python 接口，用于 relax 和物理界面分析 |
+| FastRelax | Rosetta 中用于优化结构几何和能量的协议 |
+| RMSD | 两个结构间的均方根偏差 |
+| dSASA | 结合造成的溶剂可及表面积变化，常用于表示埋藏界面大小 |
+| avidity | 多价结合导致的表观结合增强，不能等同单价亲和力 |
+
+## 21. 引用与进一步阅读
+
+- Pacesa M, et al. [One-shot design of functional protein binders with BindCraft](https://www.nature.com/articles/s41586-025-09429-6). *Nature* 646, 483–492 (2025).
+- [BindCraft GitHub repository](https://github.com/martinpacesa/BindCraft)
+- [BindCraft official Wiki](https://github.com/martinpacesa/BindCraft/wiki/De-novo-binder-design-with-BindCraft)
+- Dauparas J, et al. [Robust deep learning–based protein sequence design using ProteinMPNN](https://www.science.org/doi/10.1126/science.add2187). *Science* 378, eadd2187 (2022).
+- Jumper J, et al. [Highly accurate protein structure prediction with AlphaFold](https://www.nature.com/articles/s41586-021-03819-2). *Nature* 596, 583–589 (2021).
+
+---
+
+### 最简实践结论
+
+用干净、合理、尽量小的 target PDB；首轮坚持默认 JSON 和 filters；采样足够多并保留界面多样性；在完整生物学背景中复查；最后用表达、单分散、折叠、动力学、位点与脱靶实验逐层验证。i_pTM 是优先级工具，不是亲和力预测器。
